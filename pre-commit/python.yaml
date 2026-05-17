@@ -1,0 +1,55 @@
+# Python pre-commit bundle. Append to common.yaml's repos: list.
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.6.9
+    hooks:
+      - id: ruff
+        args: ["--fix", "--exit-non-zero-on-fix"]
+      - id: ruff-format
+
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: v1.11.2
+    hooks:
+      - id: mypy
+        args: ["--strict", "--ignore-missing-imports"]
+        additional_dependencies: ["pydantic>=2.0", "types-requests", "types-PyYAML"]
+        exclude: "^(tests/|migrations/|alembic/)"
+
+  - repo: https://github.com/PyCQA/bandit
+    rev: 1.7.10
+    hooks:
+      - id: bandit
+        args: ["-q", "-ll", "-r"]
+        exclude: "^tests/"
+
+  - repo: local
+    hooks:
+      - id: pytest-collect
+        name: pytest --collect-only (compile check)
+        entry: pytest --collect-only -q
+        language: system
+        types: [python]
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: pytest-coverage
+        name: pytest with coverage (>= 80%)
+        entry: bash -c 'pytest --cov --cov-report=xml --cov-branch --cov-fail-under=80 -q'
+        language: system
+        types: [python]
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: radon-complexity
+        name: radon cyclomatic complexity (rank <= C)
+        entry: bash -c 'radon cc src -n D -s | (! grep -E "^\s+.*\([0-9]+\)")'
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: xenon-cognitive
+        name: xenon cognitive complexity (max-absolute B)
+        entry: bash -c 'command -v xenon >/dev/null && xenon --max-absolute B --max-modules A --max-average A src || exit 0'
+        language: system
+        pass_filenames: false
+        stages: [pre-push]

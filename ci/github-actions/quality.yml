@@ -1,0 +1,284 @@
+# Reusable workflow: all-OSS quality gates + Qlty Cloud observation.
+#
+# Replaces SonarQube. Blocking gates: lint, typecheck, tests, diff-cover (>=80%),
+# Semgrep (security), jscpd (duplication), cognitive-complexity per stack.
+# Non-blocking observation: Qlty Cloud dashboard (free up to 5 users).
+#
+# Consume from a project repo:
+#
+#   jobs:
+#     quality:
+#       uses: <org>/engineering-standards/.github/workflows/quality.yml@main
+#       with:
+#         stack: "python,typescript"
+#         coverage_threshold: 80
+#       secrets: inherit
+
+name: quality
+
+on:
+  workflow_call:
+    inputs:
+      stack:
+        description: "Comma-separated stacks: python,typescript,jvm"
+        required: true
+        type: string
+      coverage_threshold:
+        required: false
+        type: number
+        default: 80
+      branch_coverage_threshold:
+        required: false
+        type: number
+        default: 70
+      duplication_threshold:
+        description: "Max % duplicate lines (jscpd)"
+        required: false
+        type: number
+        default: 3
+      complexity_threshold:
+        description: "Max cognitive complexity per function"
+        required: false
+        type: number
+        default: 15
+      python_version:
+        required: false
+        type: string
+        default: "3.11"
+      node_version:
+        required: false
+        type: string
+        default: "20"
+      java_version:
+        required: false
+        type: string
+        default: "21"
+      enable_qlty:
+        description: "Upload coverage + findings to Qlty Cloud (observation-only)"
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      QLTY_COVERAGE_TOKEN:
+        required: false
+      SEMGREP_APP_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+  security-events: write
+  id-token: write
+
+jobs:
+  quality-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # diff-cover, jscpd, and Qlty need full history
+
+      # ====================== Python ======================
+      - name: Set up Python
+        if: contains(inputs.stack, 'python')
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+          cache: pip
+
+      - name: Install Python deps
+        if: contains(inputs.stack, 'python')
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff mypy pytest pytest-cov pytest-asyncio hypothesis bandit radon xenon diff-cover semgrep
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          if [ -f requirements/base.txt ]; then pip install -r requirements/base.txt; fi
+          if [ -f pyproject.toml ]; then pip install -e ".[dev]" 2>/dev/null || pip install -e . 2>/dev/null || true; fi
+
+      - name: Python lint (ruff) with reviewdog
+        if: contains(inputs.stack, 'python')
+        uses: reviewdog/action-ruff@v1
+        with:
+          reporter: github-pr-review
+          fail_on_error: true
+          level: error
+        env:
+          REVIEWDOG_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Python typecheck (mypy --strict)
+        if: contains(inputs.stack, 'python')
+        run: mypy --strict src
+
+      - name: Python security (bandit)
+        if: contains(inputs.stack, 'python')
+        run: bandit -q -ll -r src
+
+      - name: Python cognitive complexity (xenon)
+        if: contains(inputs.stack, 'python')
+        run: |
+          # max absolute rank A (cyclomatic <= 5) per module
+          # max absolute rank B (cyclomatic <= 10) per function/method
+          # max average rank A overall
+          xenon --max-absolute B --max-modules A --max-average A src
+
+      - name: Python tests + coverage
+        if: contains(inputs.stack, 'python')
+        run: pytest --cov --cov-report=xml --cov-report=lcov --cov-branch -q
+
+      # ====================== TypeScript ======================
+      - name: Set up Node
+        if: contains(inputs.stack, 'typescript')
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: npm
+
+      - name: Install Node deps
+        if: contains(inputs.stack, 'typescript')
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            npm install -g pnpm && pnpm install --frozen-lockfile
+          else
+            npm ci
+          fi
+
+      - name: TS lint (with eslint-plugin-sonarjs) via reviewdog
+        if: contains(inputs.stack, 'typescript')
+        uses: reviewdog/action-eslint@v1
+        with:
+          reporter: github-pr-review
+          eslint_flags: "src/**/*.{ts,tsx}"
+          fail_on_error: true
+          level: error
+        env:
+          REVIEWDOG_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: TS typecheck
+        if: contains(inputs.stack, 'typescript')
+        run: |
+          PM=$(command -v pnpm >/dev/null && echo pnpm || echo npm)
+          $PM run typecheck
+
+      - name: TS tests + coverage
+        if: contains(inputs.stack, 'typescript')
+        run: |
+          PM=$(command -v pnpm >/dev/null && echo pnpm || echo npm)
+          $PM run test -- --coverage --run
+
+      # ====================== JVM ======================
+      - name: Set up JDK
+        if: contains(inputs.stack, 'jvm')
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+
+      - name: Gradle check + test + jacoco + detekt + pmd
+        if: contains(inputs.stack, 'jvm') && hashFiles('gradlew') != ''
+        run: ./gradlew check test jacocoTestReport jacocoTestCoverageVerification detekt pmdMain --no-daemon
+
+      - name: Maven verify
+        if: contains(inputs.stack, 'jvm') && hashFiles('pom.xml') != ''
+        run: mvn -B verify
+
+      # ====================== Cross-stack: duplication ======================
+      - name: jscpd (duplication <= ${{ inputs.duplication_threshold }}%)
+        uses: getsentry/action-github-app-token@v3
+        if: false  # placeholder if you later want app-token gating
+        id: jscpd-token
+      - name: Run jscpd
+        run: |
+          npx -y jscpd@4 \
+            --threshold ${{ inputs.duplication_threshold }} \
+            --reporters console,markdown \
+            --output ./jscpd-report \
+            --gitignore \
+            --silent || (echo "::error::Duplication > ${{ inputs.duplication_threshold }}%" && exit 1)
+
+      # ====================== Cross-stack: security (Semgrep) ======================
+      - name: Semgrep
+        uses: returntocorp/semgrep-action@v1
+        with:
+          config: >-
+            p/security-audit
+            p/owasp-top-ten
+            p/cwe-top-25
+            p/secrets
+            ${{ contains(inputs.stack, 'python')     && 'p/python'     || '' }}
+            ${{ contains(inputs.stack, 'typescript') && 'p/typescript' || '' }}
+            ${{ contains(inputs.stack, 'jvm')        && 'p/java'       || '' }}
+          publishToken: ${{ secrets.SEMGREP_APP_TOKEN }}
+          publishDeployment: ${{ secrets.SEMGREP_APP_TOKEN && '1' || '' }}
+          generateSarif: "1"
+
+      - name: Upload Semgrep SARIF to GitHub Security
+        if: always() && hashFiles('semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+
+      # ====================== Cross-stack: CodeQL (free for public/GHAS) ======================
+      - name: CodeQL init
+        if: contains(inputs.stack, 'python') || contains(inputs.stack, 'typescript') || contains(inputs.stack, 'jvm')
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{
+            (contains(inputs.stack, 'python')     && 'python,'    || '')
+            }}${{ (contains(inputs.stack, 'typescript') && 'javascript,' || '')
+            }}${{ (contains(inputs.stack, 'jvm')        && 'java'         || '') }}
+        continue-on-error: true
+
+      - name: CodeQL analyze
+        uses: github/codeql-action/analyze@v3
+        continue-on-error: true
+
+      # ====================== Diff-coverage gate (BLOCKING) ======================
+      - name: Install diff-cover
+        run: pip install diff-cover
+
+      - name: Diff-coverage gate (>= ${{ inputs.coverage_threshold }}%)
+        run: |
+          for f in coverage.xml coverage/cobertura-coverage.xml coverage/lcov.info build/reports/jacoco/test/jacocoTestReport.xml target/site/jacoco/jacoco.xml; do
+            if [ -f "$f" ]; then
+              echo "Using coverage report: $f"
+              diff-cover "$f" \
+                --compare-branch=origin/${{ github.base_ref || 'main' }} \
+                --fail-under=${{ inputs.coverage_threshold }} \
+                --html-report diff-coverage.html \
+                --markdown-report diff-coverage.md
+              break
+            fi
+          done
+
+      - name: Post diff-coverage as PR comment
+        if: github.event_name == 'pull_request' && hashFiles('diff-coverage.md') != ''
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          path: diff-coverage.md
+          header: diff-coverage
+
+      - name: Upload diff-coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diff-coverage
+          path: |
+            diff-coverage.html
+            diff-coverage.md
+            jscpd-report/
+          if-no-files-found: ignore
+
+      # ====================== Qlty Cloud (observation-only) ======================
+      - name: Upload coverage to Qlty Cloud
+        if: inputs.enable_qlty
+        uses: qltysh/qlty-action/coverage@v1
+        continue-on-error: true
+        with:
+          oidc: true
+          token: ${{ secrets.QLTY_COVERAGE_TOKEN }}
+          files: |
+            coverage.xml
+            coverage/lcov.info
+            build/reports/jacoco/test/jacocoTestReport.xml
+            target/site/jacoco/jacoco.xml

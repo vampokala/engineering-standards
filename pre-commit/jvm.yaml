@@ -1,0 +1,45 @@
+# JVM (Java/Kotlin) pre-commit bundle. Append to common.yaml's repos: list.
+repos:
+  - repo: https://github.com/macisamuele/language-formatters-pre-commit-hooks
+    rev: v2.14.0
+    hooks:
+      - id: pretty-format-java
+        args: ["--autofix"]
+      - id: pretty-format-kotlin
+        args: ["--autofix"]
+
+  - repo: local
+    hooks:
+      - id: ktlint
+        name: ktlint
+        entry: bash -c 'if command -v ktlint >/dev/null; then ktlint --relative "$@"; fi' --
+        language: system
+        types: [kotlin]
+
+      - id: detekt
+        name: detekt
+        entry: bash -c 'if [ -f gradlew ] && grep -q "detekt" build.gradle.kts 2>/dev/null; then ./gradlew detekt --no-daemon; fi'
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: spotbugs
+        name: SpotBugs (Java)
+        entry: bash -c 'if [ -f gradlew ] && grep -q "spotbugs" build.gradle 2>/dev/null; then ./gradlew spotbugsMain --no-daemon; fi'
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: pmd-cognitive
+        name: PMD CognitiveComplexity (Java)
+        entry: bash -c 'if [ -f gradlew ] && grep -q "pmd" build.gradle 2>/dev/null; then ./gradlew pmdMain --no-daemon; fi'
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: gradle-test-coverage
+        name: gradle test + jacoco (>= 80%)
+        entry: bash -c 'if [ -f gradlew ]; then ./gradlew test jacocoTestReport jacocoTestCoverageVerification --no-daemon; fi'
+        language: system
+        pass_filenames: false
+        stages: [pre-push]

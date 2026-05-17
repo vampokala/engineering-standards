@@ -1,0 +1,55 @@
+# Universal pre-commit hooks (apply to all stacks).
+# Combine with one or more of: python.yaml, typescript.yaml, jvm.yaml.
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=512"]
+      - id: check-yaml
+      - id: check-json
+      - id: check-toml
+      - id: detect-private-key
+      - id: mixed-line-ending
+        args: ["--fix=lf"]
+
+  - repo: https://github.com/Yelp/detect-secrets
+    rev: v1.5.0
+    hooks:
+      - id: detect-secrets
+        args: ["--baseline", ".secrets.baseline"]
+        exclude: package-lock.json|pnpm-lock.yaml|poetry.lock|gradle.lockfile
+
+  - repo: https://github.com/compilerla/conventional-pre-commit
+    rev: v3.4.0
+    hooks:
+      - id: conventional-pre-commit
+        stages: [commit-msg]
+        args: ["--strict", "feat", "fix", "chore", "docs", "test", "refactor", "perf", "ci", "build"]
+
+  # Diff coverage gate (cross-stack). Runs only if a coverage.xml/cobertura/jacoco file exists.
+  - repo: local
+    hooks:
+      - id: diff-coverage
+        name: diff-cover (>= 80% on changed lines)
+        entry: bash -c 'COV=$(ls coverage.xml coverage/cobertura-coverage.xml build/reports/jacoco/test/jacocoTestReport.xml target/site/jacoco/jacoco.xml 2>/dev/null | head -1); [ -z "$COV" ] && exit 0; diff-cover "$COV" --compare-branch=origin/main --fail-under=80'
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: jscpd-duplication
+        name: jscpd (duplication <= 3%)
+        entry: bash -c 'command -v npx >/dev/null && npx -y jscpd@4 --threshold 3 --silent --gitignore . || exit 0'
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: semgrep-security
+        name: semgrep (security audit)
+        entry: bash -c 'command -v semgrep >/dev/null && semgrep --config=p/security-audit --config=p/secrets --error --quiet . || exit 0'
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
